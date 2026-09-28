@@ -21,6 +21,7 @@ from monarchmoney.monarchmoney import MonarchMoneyEndpoints
 # api.monarch.com is the correct endpoint used by the Monarch web app.
 MonarchMoneyEndpoints.BASE_URL = "https://api.monarch.com"
 
+from gql import gql
 from pydantic import BaseModel, Field
 from monarch_mcp_server.secure_session import secure_session
 
@@ -1454,6 +1455,79 @@ def search_merchants(query: str, limit: int = 20) -> str:
         return f"Error searching merchants: {str(e)}"
 
 
+GET_MERCHANT_QUERY = gql("""
+    query Common_GetEditMerchant($merchantId: ID!) {
+        merchant(id: $merchantId) {
+            id
+            name
+            recurringTransactionStream {
+                id
+                frequency
+                amount
+                baseDate
+                isActive
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+UPDATE_MERCHANT_MUTATION = gql("""
+    mutation Common_UpdateMerchant($input: UpdateMerchantInput!) {
+        updateMerchant(input: $input) {
+            merchant {
+                id
+                name
+                recurringTransactionStream {
+                    id
+                    frequency
+                    amount
+                    baseDate
+                    isActive
+                    __typename
+                }
+                __typename
+            }
+            errors {
+                fieldErrors { field messages __typename }
+                message
+                code
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+
+async def _get_merchant(client: MonarchMoney, merchant_id: str) -> Dict[str, Any]:
+    """Fetch a merchant's name and current recurring stream (None if not recurring)."""
+    result = await client.gql_call(
+        operation="Common_GetEditMerchant",
+        graphql_query=GET_MERCHANT_QUERY,
+        variables={"merchantId": merchant_id},
+    )
+    if not (merchant := result.get("merchant")):
+        raise ValueError(f"Merchant {merchant_id} not found")
+
+    return merchant
+
+
+def _recurrence_input(stream: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Convert a merchant's recurringTransactionStream into UpdateMerchantInput.recurrence."""
+    if stream is None:
+        return {"isRecurring": False, "amount": 0, "isActive": True}
+
+    return {
+        "isRecurring": True,
+        "frequency": stream["frequency"],
+        "baseDate": stream["baseDate"],
+        "amount": stream["amount"],
+        "isActive": stream["isActive"],
+    }
+
+
 @mcp.tool()
 def update_merchant(
     merchant_id: str,
@@ -1462,6 +1536,7 @@ def update_merchant(
     """
     Rename a Monarch Money merchant. This renames the merchant globally —
     all transactions from this merchant will show the new name.
+    The merchant's recurring settings are preserved.
 
     Use get_transactions or get_transaction_details to find the merchant ID.
 
@@ -1472,34 +1547,15 @@ def update_merchant(
     try:
         async def _update_merchant():
             client = await get_monarch_client()
-            from gql import gql as gql_parse
-
-            query = gql_parse("""
-                mutation Common_UpdateMerchant($input: UpdateMerchantInput!) {
-                    updateMerchant(input: $input) {
-                        merchant {
-                            id
-                            name
-                            __typename
-                        }
-                        errors {
-                            fieldErrors { field messages __typename }
-                            message
-                            code
-                            __typename
-                        }
-                        __typename
-                    }
-                }
-            """)
+            merchant = await _get_merchant(client, merchant_id)
             return await client.gql_call(
                 operation="Common_UpdateMerchant",
-                graphql_query=query,
+                graphql_query=UPDATE_MERCHANT_MUTATION,
                 variables={
                     "input": {
                         "merchantId": merchant_id,
                         "name": name,
-                        "recurrence": {"isRecurring": False, "amount": 0, "isActive": True},
+                        "recurrence": _recurrence_input(merchant["recurringTransactionStream"]),
                     }
                 },
             )
@@ -1513,6 +1569,78 @@ def update_merchant(
     except Exception as e:
         logger.error(f"Failed to update merchant: {e}")
         return f"Error updating merchant: {str(e)}"
+
+
+@mcp.tool()
+def update_recurring_stream(
+    merchant_id: str,
+    is_recurring: bool,
+    frequency: Optional[str] = None,
+    base_date: Optional[str] = None,
+    amount: Optional[float] = None,
+    is_active: Optional[bool] = None,
+) -> str:
+    """
+    Edit a merchant's recurring transaction stream (the Recurring page).
+
+    Recurring streams belong to merchants. Unset fields keep the stream's current value.
+    Get merchant IDs from get_recurring_transactions (stream.merchant.id) or search_merchants.
+
+    Args:
+        merchant_id: The merchant whose recurring stream to edit
+        is_recurring: False removes the merchant from Recurring; True creates/updates the stream
+        frequency: weekly, biweekly, semimonthly_start_mid (1st & 15th),
+            semimonthly_mid_end (15th & last day), monthly, bimonthly, quarterly,
+            semiyearly, yearly. Required when creating a new stream.
+        base_date: A date the transaction occurs on (YYYY-MM-DD); anchors the schedule.
+            Required when creating a new stream.
+        amount: Expected amount (negative for expenses, positive for income).
+            Required when creating a new stream.
+        is_active: False marks the stream as cancelled/ended but keeps its history
+    """
+    try:
+        async def _update_stream():
+            client = await get_monarch_client()
+            merchant = await _get_merchant(client, merchant_id)
+            if is_recurring:
+                if stream := merchant["recurringTransactionStream"]:
+                    recurrence = _recurrence_input(stream)
+                else:
+                    recurrence = {"isRecurring": True, "isActive": True}
+                for key, value in (
+                    ("frequency", frequency),
+                    ("baseDate", base_date),
+                    ("amount", amount),
+                    ("isActive", is_active),
+                ):
+                    if value is not None:
+                        recurrence[key] = value
+                if missing := [k for k in ("frequency", "baseDate", "amount") if recurrence.get(k) is None]:
+                    raise ValueError(f"New recurring stream requires: {', '.join(missing)}")
+            else:
+                recurrence = _recurrence_input(None)
+
+            return await client.gql_call(
+                operation="Common_UpdateMerchant",
+                graphql_query=UPDATE_MERCHANT_MUTATION,
+                variables={
+                    "input": {
+                        "merchantId": merchant_id,
+                        "name": merchant["name"],
+                        "recurrence": recurrence,
+                    }
+                },
+            )
+
+        result = run_async(_update_stream())
+        if errors := result.get("updateMerchant", {}).get("errors"):
+            return f"Error updating recurring stream: {errors}"
+
+        merchant = result["updateMerchant"]["merchant"]
+        return json.dumps(merchant, indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to update recurring stream: {e}")
+        return f"Error updating recurring stream: {str(e)}"
 
 
 @mcp.tool()

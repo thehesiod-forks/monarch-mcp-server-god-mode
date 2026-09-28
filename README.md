@@ -200,7 +200,8 @@ Once authenticated, you have access to 39 powerful tools for managing your finan
 | `get_transaction_rules` | List all rules with criteria and actions | None |
 | `update_transaction_rule` | Update an existing rule in-place | `rule_id`, `original_statement_contains`?, `merchant_name_exactly`?, `set_category_id`?, `set_hide_from_reports`?, `apply_to_existing`? |
 | `delete_transaction_rule` | Delete a rule by ID | `rule_id` |
-| `update_merchant` | Rename a merchant globally | `merchant_id`, `name` |
+| `update_merchant` | Rename a merchant globally (keeps recurring settings) | `merchant_id`, `name` |
+| `update_recurring_stream` | Add, edit, cancel, or remove a merchant's recurring stream | `merchant_id`, `is_recurring`, `frequency`, `base_date`, `amount`, `is_active` |
 | `merge_merchants` | Merge duplicate merchant into another | `source_merchant_id`, `target_merchant_id` |
 
 ### Budgets & Cashflow
