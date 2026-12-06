@@ -202,6 +202,12 @@ Once authenticated, you have access to 39 powerful tools for managing your finan
 | `delete_transaction_rule` | Delete a rule by ID | `rule_id` |
 | `update_merchant` | Rename a merchant globally (keeps recurring settings) | `merchant_id`, `name` |
 | `update_recurring_stream` | Add, edit, cancel, or remove a merchant's recurring stream | `merchant_id`, `is_recurring`, `frequency`, `base_date`, `amount`, `is_active` |
+| `set_flex_budget_amount` | Set the Flexible bucket total (flex budgeting) | `amount`, `month`, `apply_to_future` |
+| `set_debt_paydown_budget` | Budget a monthly pay-down for a credit card/loan (Contributions → Pay down) | `account_id`, `amount`, `month`, `apply_to_future` |
+| `update_debt_account` | Set a liability's APR, minimum/planned payment, or exclude it from pay-down | `account_id`, `interest_rate`, `minimum_payment`, `planned_payment`, `exclude_from_debt_paydown` |
+| `save_debt_paydown_to_budget` | "Save to budget" for the pay-down plan (fills Contributions → Pay down) | `account_ids_to_include`, `debt_paydown_method`, `account_ids_to_exclude` |
+| `get_recurring_review_queue` | List detected recurring merchants/accounts awaiting review, with each merchant's last 3 transactions | None |
+| `review_recurring_stream` | "Save as recurring" or "Not recurring" for a review-queue item | `stream_id`, `is_recurring`, optional `frequency`, `base_date`, `amount`, `day_of_the_month`, `account_id`, `name`, `is_active` |
 | `merge_merchants` | Merge duplicate merchant into another | `source_merchant_id`, `target_merchant_id` |
 
 ### Budgets & Cashflow

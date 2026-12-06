@@ -1643,6 +1643,172 @@ def update_recurring_stream(
         return f"Error updating recurring stream: {str(e)}"
 
 
+GET_RECURRING_STREAMS_QUERY = gql("""
+    query Common_GetRecurringStreams($includeLiabilities: Boolean) {
+        recurringTransactionStreams(includePending: true, includeLiabilities: $includeLiabilities) {
+            stream {
+                id
+                reviewStatus
+                frequency
+                amount
+                baseDate
+                dayOfTheMonth
+                isApproximate
+                name
+                recurringType
+                merchant { id name __typename }
+                creditReportLiabilityAccount {
+                    id
+                    account { id displayName __typename }
+                    __typename
+                }
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+GET_MERCHANT_LAST_TRANSACTIONS_QUERY = gql("""
+    query Common_GetReviewedMerchantLastTransactions($merchantId: UUID!, $endDate: Date!) {
+        allTransactions(filters: {merchants: [$merchantId], endDate: $endDate}) {
+            totalCount
+            results(limit: 3) {
+                id
+                date
+                amount
+                account { id displayName __typename }
+                category { id name __typename }
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+REVIEW_STREAM_MUTATION = gql("""
+    mutation Common_ReviewStream($input: ReviewRecurringStreamInput!) {
+        reviewRecurringStream(input: $input) {
+            stream { id reviewStatus __typename }
+            errors {
+                fieldErrors { field messages __typename }
+                message
+                code
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+
+@mcp.tool()
+def get_recurring_review_queue() -> str:
+    """
+    List recurring merchants and credit-report accounts that Monarch detected and that are
+    awaiting review (the "N new recurring merchants and accounts for you to review" banner).
+
+    Each item has the stream (id, name, frequency, amount, baseDate, recurringType, merchant or
+    liability account) plus the merchant's last 3 transactions and total transaction count to
+    judge whether it is really recurring. Resolve items with review_recurring_stream.
+    """
+    try:
+        async def _get_queue():
+            client = await get_monarch_client()
+            result = await client.gql_call(
+                operation="Common_GetRecurringStreams",
+                graphql_query=GET_RECURRING_STREAMS_QUERY,
+                variables={"includeLiabilities": True},
+            )
+            pending = [
+                item["stream"]
+                for item in result["recurringTransactionStreams"]
+                if item["stream"]["reviewStatus"] == "pending"
+            ]
+
+            async def _last_transactions(stream: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not (merchant := stream.get("merchant")):
+                    return None
+
+                txns = await client.gql_call(
+                    operation="Common_GetReviewedMerchantLastTransactions",
+                    graphql_query=GET_MERCHANT_LAST_TRANSACTIONS_QUERY,
+                    variables={"merchantId": merchant["id"], "endDate": date.today().isoformat()},
+                )
+                return txns["allTransactions"]
+
+            last = await asyncio.gather(*(_last_transactions(s) for s in pending))
+            return [{**stream, "lastTransactions": txns} for stream, txns in zip(pending, last)]
+
+        return json.dumps(run_async(_get_queue()), indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to get recurring review queue: {e}")
+        return f"Error getting recurring review queue: {str(e)}"
+
+
+@mcp.tool()
+def review_recurring_stream(
+    stream_id: str,
+    is_recurring: bool,
+    frequency: Optional[str] = None,
+    base_date: Optional[str] = None,
+    amount: Optional[float] = None,
+    day_of_the_month: Optional[str] = None,
+    account_id: Optional[str] = None,
+    name: Optional[str] = None,
+    is_active: Optional[bool] = None,
+) -> str:
+    """
+    Resolve a pending item from get_recurring_review_queue — the same as the web app's
+    "Save as recurring" / "Not recurring" buttons.
+
+    Args:
+        stream_id: Stream id from get_recurring_review_queue (not the merchant id)
+        is_recurring: True = "Save as recurring" (approve); False = "Not recurring" (ignore)
+        frequency: Optional override when saving (monthly, yearly, semimonthly_start_mid, ...)
+        base_date: Optional override when saving (YYYY-MM-DD)
+        amount: Optional override when saving (negative for expenses)
+        day_of_the_month: Optional override when saving
+        account_id: Optional payment account override when saving
+        name: Optional display name override when saving
+        is_active: Optional; False saves it as an ended/cancelled stream
+    """
+    try:
+        review_input: Dict[str, Any] = {
+            "streamId": stream_id,
+            "reviewStatus": "approved" if is_recurring else "ignored",
+        }
+        if is_recurring:
+            for key, value in (
+                ("frequency", frequency),
+                ("baseDate", base_date),
+                ("amount", amount),
+                ("dayOfTheMonth", day_of_the_month),
+                ("accountId", account_id),
+                ("name", name),
+                ("isActive", is_active),
+            ):
+                if value is not None:
+                    review_input[key] = value
+
+        async def _review():
+            client = await get_monarch_client()
+            return await client.gql_call(
+                operation="Common_ReviewStream",
+                graphql_query=REVIEW_STREAM_MUTATION,
+                variables={"input": review_input},
+            )
+
+        result = run_async(_review())["reviewRecurringStream"]
+        if errors := result.get("errors"):
+            return f"Error reviewing recurring stream: {errors}"
+
+        return json.dumps(result["stream"], indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to review recurring stream: {e}")
+        return f"Error reviewing recurring stream: {str(e)}"
+
+
 @mcp.tool()
 def merge_merchants(
     source_merchant_id: str,
@@ -1904,6 +2070,235 @@ def set_budget_amount(
     except Exception as e:
         logger.error(f"Failed to set budget amount: {e}")
         return f"Error setting budget amount: {str(e)}"
+
+
+SET_FLEX_BUDGET_MUTATION = gql("""
+    mutation Common_UpdateFlexBudgetMutation($input: UpdateOrCreateFlexBudgetItemMutationInput!) {
+        updateOrCreateFlexBudgetItem(input: $input) {
+            budgetItem { id budgetAmount __typename }
+            __typename
+        }
+    }
+""")
+
+SET_DEBT_PAYDOWN_BUDGET_MUTATION = gql("""
+    mutation Common_SetDebtPaydownBudgetAmount($input: SetDebtPaydownBudgetAmountInput!) {
+        setDebtPaydownBudgetAmount(input: $input) {
+            success
+            errors {
+                fieldErrors { field messages __typename }
+                message
+                code
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+
+def _month_start(month: Optional[str]) -> str:
+    """YYYY-MM (or None for the current month) -> YYYY-MM-01."""
+    return f"{month}-01" if month else date.today().replace(day=1).isoformat()
+
+
+@mcp.tool()
+def set_flex_budget_amount(
+    amount: float,
+    month: Optional[str] = None,
+    apply_to_future: bool = True,
+) -> str:
+    """
+    Set the Flexible bucket total on the budget page (flex budgeting mode).
+
+    In flex budgeting, categories marked Flexible roll up into one bucket whose amount is set
+    separately from the per-category budgets; leaving it at $0 shows an "Unallocated Flexible
+    Budget" deficit. Set it to the sum of the flexible categories' budgets.
+
+    Args:
+        amount: Flexible bucket amount per month
+        month: Month in YYYY-MM format. Defaults to current month
+        apply_to_future: Apply to this and all future months (default True)
+    """
+    try:
+        async def _set_flex():
+            client = await get_monarch_client()
+            return await client.gql_call(
+                operation="Common_UpdateFlexBudgetMutation",
+                graphql_query=SET_FLEX_BUDGET_MUTATION,
+                variables={"input": {"startDate": _month_start(month), "amount": amount, "applyToFuture": apply_to_future}},
+            )
+
+        return json.dumps(run_async(_set_flex())["updateOrCreateFlexBudgetItem"], indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to set flex budget amount: {e}")
+        return f"Error setting flex budget amount: {str(e)}"
+
+
+@mcp.tool()
+def set_debt_paydown_budget(
+    account_id: str,
+    amount: float,
+    month: Optional[str] = None,
+    apply_to_future: bool = True,
+) -> str:
+    """
+    Budget a monthly pay-down amount for a liability account (credit card, loan). It appears in
+    the budget page's Contributions → Pay down section and Goals → Pay down.
+
+    Args:
+        account_id: Liability account id (from get_accounts)
+        amount: Planned monthly payment; 0 removes it
+        month: Month in YYYY-MM format. Defaults to current month
+        apply_to_future: Apply to this and all future months (default True)
+    """
+    try:
+        async def _set_paydown():
+            client = await get_monarch_client()
+            return await client.gql_call(
+                operation="Common_SetDebtPaydownBudgetAmount",
+                graphql_query=SET_DEBT_PAYDOWN_BUDGET_MUTATION,
+                variables={"input": {"month": _month_start(month), "accountId": account_id, "amount": amount,
+                                     "applyToFuture": apply_to_future}},
+            )
+
+        result = run_async(_set_paydown())["setDebtPaydownBudgetAmount"]
+        if errors := result.get("errors"):
+            return f"Error setting debt paydown budget: {errors}"
+
+        return json.dumps(result, indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to set debt paydown budget: {e}")
+        return f"Error setting debt paydown budget: {str(e)}"
+
+
+UPDATE_DEBT_ACCOUNT_MUTATION = gql("""
+    mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
+        updateAccount(input: $input) {
+            account {
+                id
+                displayName
+                plannedPayment
+                minimumPayment
+                interestRate
+                apr
+                __typename
+            }
+            errors {
+                fieldErrors { field messages __typename }
+                message
+                code
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+SAVE_DEBT_PAYDOWN_TO_BUDGET_MUTATION = gql("""
+    mutation Common_SaveDebtPaydownProjectionToBudget($input: SaveDebtPaydownProjectionToBudgetInput!) {
+        saveDebtPaydownProjectionToBudget(input: $input) {
+            success
+            errors {
+                fieldErrors { field messages __typename }
+                message
+                code
+                __typename
+            }
+            __typename
+        }
+    }
+""")
+
+
+@mcp.tool()
+def update_debt_account(
+    account_id: str,
+    interest_rate: Optional[float] = None,
+    minimum_payment: Optional[float] = None,
+    planned_payment: Optional[float] = None,
+    exclude_from_debt_paydown: Optional[bool] = None,
+) -> str:
+    """
+    Set a liability account's pay-down details (Goals → Pay down → Edit account details / Manage).
+
+    Args:
+        account_id: Liability account id (from get_accounts)
+        interest_rate: APR in percent (0 allowed, e.g. a 0% promo)
+        minimum_payment: Minimum monthly payment (principal + interest only)
+        planned_payment: Planned monthly payment when paying more than the minimum
+        exclude_from_debt_paydown: True hides the account from the pay-down projection, e.g. a
+            mortgage/loan already budgeted as an expense category, or a card paid in full monthly
+    """
+    try:
+        account_input: Dict[str, Any] = {"id": account_id}
+        for key, value in (
+            ("interestRate", interest_rate),
+            ("minimumPayment", minimum_payment),
+            ("plannedPayment", planned_payment),
+            ("excludeFromDebtPaydown", exclude_from_debt_paydown),
+        ):
+            if value is not None:
+                account_input[key] = value
+
+        async def _update():
+            client = await get_monarch_client()
+            return await client.gql_call(
+                operation="Common_UpdateAccount",
+                graphql_query=UPDATE_DEBT_ACCOUNT_MUTATION,
+                variables={"input": account_input},
+            )
+
+        result = run_async(_update())["updateAccount"]
+        if errors := result.get("errors"):
+            return f"Error updating debt account: {errors}"
+
+        return json.dumps(result["account"], indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to update debt account: {e}")
+        return f"Error updating debt account: {str(e)}"
+
+
+@mcp.tool()
+def save_debt_paydown_to_budget(
+    account_ids_to_include: List[str],
+    debt_paydown_method: str = "avalanche",
+    account_ids_to_exclude: Optional[List[str]] = None,
+) -> str:
+    """
+    "Save to budget" from Goals → Pay down: turns the pay-down projection into budget
+    Contributions → Pay down amounts for the given accounts. Until this runs, the budget shows
+    "None of your liability accounts are included in the budget" even with planned payments set.
+
+    Set APR / minimum / planned payments first with update_debt_account.
+
+    Args:
+        account_ids_to_include: Liability accounts to budget (e.g. credit cards being paid down)
+        debt_paydown_method: "planned" (each account's own payment), "avalanche" (highest APR
+            first, freed payments roll to the next) or "snowball" (smallest balance first)
+        account_ids_to_exclude: Accounts to leave out of the budget
+    """
+    try:
+        async def _save():
+            client = await get_monarch_client()
+            return await client.gql_call(
+                operation="Common_SaveDebtPaydownProjectionToBudget",
+                graphql_query=SAVE_DEBT_PAYDOWN_TO_BUDGET_MUTATION,
+                variables={"input": {
+                    "debtPaydownMethod": debt_paydown_method,
+                    "accountIdsToInclude": account_ids_to_include,
+                    "accountIdsToExclude": account_ids_to_exclude or [],
+                }},
+            )
+
+        result = run_async(_save())["saveDebtPaydownProjectionToBudget"]
+        if errors := result.get("errors"):
+            return f"Error saving debt paydown to budget: {errors}"
+
+        return json.dumps(result, indent=2, default=str)
+    except Exception as e:
+        logger.error(f"Failed to save debt paydown to budget: {e}")
+        return f"Error saving debt paydown to budget: {str(e)}"
 
 
 @mcp.tool()
