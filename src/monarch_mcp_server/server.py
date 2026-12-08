@@ -2400,14 +2400,15 @@ def update_account(
         async def _update_account():
             client = await get_monarch_client()
             kwargs = {}
+            # monarchmoney.update_account takes account_name / account_balance / hide_from_summary_list
             if name is not None:
-                kwargs["name"] = name
+                kwargs["account_name"] = name
             if balance is not None:
-                kwargs["balance"] = balance
+                kwargs["account_balance"] = balance
             if include_in_net_worth is not None:
                 kwargs["include_in_net_worth"] = include_in_net_worth
             if hide_from_overview is not None:
-                kwargs["hide_from_overview"] = hide_from_overview
+                kwargs["hide_from_summary_list"] = hide_from_overview
             return await client.update_account(account_id, **kwargs)
 
         result = run_async(_update_account())
