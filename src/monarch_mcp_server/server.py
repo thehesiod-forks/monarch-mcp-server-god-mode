@@ -271,6 +271,8 @@ def get_transactions(
                 "merchant": txn.get("merchant", {}).get("name")
                 if txn.get("merchant")
                 else None,
+                # Raw bank statement text (e.g. "TST*FOREIGNER San Mateo CA"); carries location the merchant name drops.
+                "plaid_name": txn.get("plaidName"),
                 "is_pending": txn.get("isPending", False),
             }
             transaction_list.append(transaction_info)
